@@ -29,6 +29,7 @@ import { logLandingEvent } from "@/lib/landingFunnel";
 import { SO_LEIO } from "@/lib/primeiroAcesso";
 import type { Sistema } from "./ConectarDemo";
 import { APP_EVENTS, trackApp } from "@/lib/appAnalytics";
+import { formasDoNumero, numeroNaTela, outraForma } from "@/lib/whatsapp/numeroPareamento";
 
 // O celular animado com o caminho dentro do WhatsApp (kit Stageshow) vem num
 // pedaço separado: só quem abre o modal baixa.
@@ -61,6 +62,12 @@ function passosDe(modo: Modo, sistema: Sistema): string[] {
     return modo === "codigo"
         ? ["Abra o WhatsApp no celular deste número.", menu, "Toque em Conectar um aparelho.", "Toque em Conectar com número de telefone e digite o código."]
         : ["Abra o WhatsApp no celular.", menu, "Toque em Conectar um aparelho.", "Aponte a câmera para o código desta tela."];
+}
+
+// Primeira forma do número a tentar no código (sem o nono dígito em DDD 31
+// para cima; ver numeroPareamento.ts). Sem forma conhecida, vai como veio.
+function primeiraForma(num: string): string {
+    return formasDoNumero(num)[0] ?? num;
 }
 
 export function WhatsAppConnectModal({ open, onClose, onConnected, funil }: WhatsAppConnectModalProps) {
@@ -100,6 +107,9 @@ export function WhatsAppConnectModal({ open, onClose, onConnected, funil }: What
     const [qr, setQr] = useState<string | null>(null);
     const [numero, setNumero] = useState("");
     const [codigo, setCodigo] = useState<string | null>(null);
+    // Número exato que pediu o código (com ou sem o nono dígito), para mostrar
+    // na tela e oferecer a outra forma se o celular não aceitar.
+    const [numeroUsado, setNumeroUsado] = useState<string | null>(null);
     const [copiado, setCopiado] = useState(false);
     const [errorMsg, setErrorMsg] = useState("");
     const [qrAt, setQrAt] = useState(0);
@@ -196,6 +206,7 @@ export function WhatsAppConnectModal({ open, onClose, onConnected, funil }: What
         setState("loading");
         setErrorMsg("");
         setCodigo(null);
+        setNumeroUsado(num);
         try {
             for (let tentativa = 0; tentativa < 6; tentativa++) {
                 const { data, error } = await invokeWA("connect", 20000, { number: num });
@@ -239,7 +250,7 @@ export function WhatsAppConnectModal({ open, onClose, onConnected, funil }: What
     // F4W.7.2 — reset: logout limpa a sessão travada (ex.: instância que ficou
     // "presa" após linkar em outro lugar) e começa do zero no modo atual.
     // Resolve o "Can't link devices right now" causado por sessão suja.
-    const resetConnection = useCallback(async () => {
+    const resetConnection = useCallback(async (outroNumero?: string) => {
         clearTimers();
         setState("loading");
         setErrorMsg("");
@@ -248,9 +259,10 @@ export function WhatsAppConnectModal({ open, onClose, onConnected, funil }: What
         } catch {
             /* best-effort — segue mesmo se o logout falhar */
         }
-        if (modo === "codigo" && numero) await pedirCodigo(numero);
+        const num = outroNumero || numeroUsado || primeiraForma(numero);
+        if (modo === "codigo" && num) await pedirCodigo(num);
         else await callConnect();
-    }, [invokeWA, callConnect, pedirCodigo, clearTimers, modo, numero]);
+    }, [invokeWA, callConnect, pedirCodigo, clearTimers, modo, numero, numeroUsado]);
 
     // Abre → começa no modo escolhido. Fecha → limpa timers.
     useEffect(() => {
@@ -270,7 +282,7 @@ export function WhatsAppConnectModal({ open, onClose, onConnected, funil }: What
         if (pediuSozinho.current || modo !== "codigo" || state !== "numero" || !numeroDoCadastro) return;
         if (numeroDoCadastro.replace(/\D/g, "").length < 10) return;
         pediuSozinho.current = true;
-        void pedirCodigo(numeroDoCadastro);
+        void pedirCodigo(primeiraForma(numeroDoCadastro));
     }, [open, modo, state, numeroDoCadastro, pedirCodigo]);
 
     // Esperando a leitura: poll de status; no QR, também renova o código.
@@ -308,7 +320,7 @@ export function WhatsAppConnectModal({ open, onClose, onConnected, funil }: What
             setErrorMsg(ERRO_CODIGO.invalid_number);
             return;
         }
-        void pedirCodigo(numero);
+        void pedirCodigo(primeiraForma(numero));
     };
 
     const copiar = async () => {
@@ -472,6 +484,9 @@ export function WhatsAppConnectModal({ open, onClose, onConnected, funil }: What
                                     <div className="flex w-full flex-col items-center gap-3 text-center">
                                         <p className="text-[12px] font-semibold uppercase tracking-wide text-[#64748B]">Seu código</p>
                                         <p className="font-mono text-[32px] font-bold tracking-[0.12em] text-[#0F1730]" aria-live="polite">{codigo}</p>
+                                        {numeroUsado && (
+                                            <p className="-mt-2 text-[12px] tabular-nums text-[#64748B]">Para o número {numeroNaTela(numeroUsado)}</p>
+                                        )}
                                         {noCelular ? (
                                             <button
                                                 type="button"
@@ -513,6 +528,20 @@ export function WhatsAppConnectModal({ open, onClose, onConnected, funil }: What
                                         </span>
                                         {state === "qr" ? "Esperando você ler o código" : "Esperando você digitar o código"}
                                     </p>
+                                    {state === "codigo" && numeroUsado && outraForma(numeroUsado) && (
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const outro = outraForma(numeroUsado);
+                                                if (!outro) return;
+                                                medir("cta_click", { step: "outra_forma_numero", nono: outro.length === 11 ? "com" : "sem" });
+                                                void resetConnection(outro);
+                                            }}
+                                            className={`${linkBtn} mt-2 text-center`}
+                                        >
+                                            O celular não aceitou? Gerar para {numeroNaTela(outraForma(numeroUsado) as string)}
+                                        </button>
+                                    )}
                                     {state === "qr" && (
                                         <p className="mt-1 text-[12px] tabular-nums text-[#94A3B8]">
                                             {renovaEm > 0 ? `Código novo em ${renovaEm} s` : "Renovando o código…"}
@@ -525,7 +554,7 @@ export function WhatsAppConnectModal({ open, onClose, onConnected, funil }: What
                                 <div className="mt-3 flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
                                     <button
                                         type="button"
-                                        onClick={() => void (modo === "qr" ? callConnect() : state === "error" ? pedirCodigo(numero) : resetConnection())}
+                                        onClick={() => void (modo === "qr" ? callConnect() : state === "error" ? pedirCodigo(numeroUsado || primeiraForma(numero)) : resetConnection())}
                                         className={linkBtn}
                                     >
                                         <RefreshCw className="h-3.5 w-3.5" aria-hidden />
